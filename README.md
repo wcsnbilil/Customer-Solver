@@ -1,176 +1,98 @@
 # Customer Solver
 
-维护者：[wcsnbilil](https://github.com/wcsnbilil)
+[中文](README.zh-CN.md)
 
-Customer Solver 是一个面向客服/运营场景的多 Agent 智能系统。它不是单纯的聊天机器人，而是把以下能力串成闭环：
+A multi-agent customer support backend. I built it to find out what a support bot needs besides a prompt: routing, memory, retrieval, monitoring, and a way to tell if a change made things better or worse.
 
-- 细粒度意图识别
-- 路由驱动的多 Agent 编排
-- 意图驱动 RAG 检索
-- Redis + ChromaDB 分层记忆
-- 动态 Skills 注入
-- 在线监控与路由降权
-- LLM-as-Judge 端到端评测
+Every message goes through the same steps:
 
-## 你可以先看什么
-
-- [文档中心](wiki/文档中心.md)
-- [项目定位](wiki/CustomerSolver定位与技术亮点.md)
-- [学习文档](wiki/CustomerSolver学习文档.md)
-- [技术亮点](wiki/技术亮点.md)
-- [重点代码](wiki/重点代码.md)
-- [业务流程说明](wiki/业务流程说明.md)
-- [完整使用指南](wiki/完整使用指南.md)
-
-## 快速开始
-
-### 1. 准备环境
-
-- Docker
-- Docker Compose
-- `ANTHROPIC_API_KEY`
-
-如果使用兼容 Anthropic 协议的第三方模型服务，也可以配置：
-
-```env
-ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
-ANTHROPIC_MODEL=deepseek-v4-pro
-ANTHROPIC_API_KEY=your_key
+```
+POST /chat
+  -> load memory (Redis + ChromaDB)
+  -> recognize intent
+  -> search the knowledge base (business questions only)
+  -> route to one or more agents
+  -> merge their replies
+  -> write memory back
 ```
 
-### 2. 配置环境变量
+## What it does
 
-复制示例配置：
+- Intent recognition. Three methods vote: an LLM with few-shot examples, embedding similarity, and regex patterns. The result has an intent, an urgency level (low to critical), and entities such as order ID, date, amount, and error code. If confidence is low, the intent falls back to `OTHER`.
+- Four agents: General, Technical, Billing, and Escalation. A message with two problems, like a login error plus a double charge, gets a primary agent and supporting agents that run in parallel. The Escalation agent does not try to answer. It writes a handoff for a human.
+- Tool whitelists. All agents share one tool registry, but each agent can only call the tools on its own list. Arguments are checked against a JSON Schema before the call.
+- Retrieval only when needed. Greetings and requests for a human skip the knowledge base. The search layer rewrites the query, recalls in parallel, removes duplicates, caches results, and has a circuit breaker.
+- Three layers of memory. Recent messages stay in Redis. When the list gets long, it is compressed into summaries in ChromaDB. A user profile is stored separately by `user_id`.
+- Skills. Business rules are Markdown, JSON, or TXT files in `skills/`. They are added to the prompt based on agent type and keywords. `POST /skills/reload` picks up changes without a restart.
+- Monitoring. A background job tracks success rate and latency for each agent and tool. An agent that is doing badly gets a penalty, and the router picks it less often.
+- Evaluation. `POST /eval/run` reports intent accuracy and macro-F1. An LLM judge scores replies on relevance, accuracy, completeness, and helpfulness. Results are compared with a saved baseline to catch regressions.
+
+## Run it
+
+You need Docker, Docker Compose, and an Anthropic API key.
 
 ```bash
-cp .env.example .env
-```
-
-最少确认这些变量可用：
-
-```env
-ANTHROPIC_API_KEY=your_api_key
-REDIS_PASSWORD=customer_solver_dev
-```
-
-`customer_solver_dev` 是本地演示密码；部署时请在 `.env` 中设置自己的密码。配置项和旧部署迁移说明见[完整使用指南](wiki/完整使用指南.md)。
-
-### 3. 启动服务
-
-推荐直接启动全栈：
-
-```bash
+git clone https://github.com/wcsnbilil/Customer-Solver.git
+cd Customer-Solver
+cp .env.example .env    # put your ANTHROPIC_API_KEY here
 docker compose up -d --build
 ```
 
-查看状态：
+Then open http://localhost:8000/docs and try the endpoints. `GET /health` tells you if the service is up.
 
-```bash
-docker compose ps
-```
+Any Anthropic-compatible endpoint works. Set `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` in `.env`. Each agent can also use its own model, for example `CUSTOMER_SOLVER_BILLING_MODEL`.
 
-看日志：
+The `REDIS_PASSWORD` in `.env.example` is for local use. Change it before you deploy.
 
-```bash
-docker compose logs -f customer-solver
-```
-
-### 4. 访问入口
-
-- API: `http://localhost:8000`
-- Swagger: `http://localhost:8000/docs`
-- Nginx: `http://localhost`
-- Health: `http://localhost:8000/health`
-
-## 核心功能
-
-### 对话主链路
-
-`POST /chat`
-
-流程是：
-
-```text
-读取记忆 -> 意图识别 -> 知识检索 -> Agent 路由 -> 回复生成 -> 写回记忆
-```
-
-### 知识库
-
-- `POST /search`
-- `POST /knowledge/add`
-- `POST /knowledge/upload`
-- `GET /knowledge/stats`
-
-### Skills
-
-- `GET /skills`
-- `POST /skills/reload`
-
-### 监控与评测
-
-- `GET /monitor`
-- `POST /eval/run`
-
-## 项目结构
-
-```text
-api/main.py                  FastAPI 入口
-agents/agent_orchestrator.py 多 Agent 编排
-core/intent_recognizer.py    三路融合意图识别
-core/skill_loader.py         动态 Skills 加载
-memory/conversation_memory.py  Redis + ChromaDB 记忆
-mcp/tool_manager.py          工具层、缓存、熔断、重排
-mcp/knowledge_base.py        ChromaDB 知识库
-monitor/performance_monitor.py 在线监控
-evaluation/evaluator.py      端到端评测
-wiki/                       详细文档
-skills/                     动态业务规则
-data/                       持久化数据
-```
-
-## 运行时架构
-
-```text
-用户请求
-  -> /chat
-  -> MemoryManager 读取工作记忆、情景记忆、用户画像
-  -> IntentRecognizer 输出 intent / intent_group / urgency / entities
-  -> 按意图决定是否检索知识库
-  -> AgentOrchestrator 路由到 General / Technical / Billing / Escalation
-  -> Skills 注入、工具调用、回复生成
-  -> 写回 Redis 和 ChromaDB
-  -> Monitor 采集在线指标
-  -> Evaluator 做意图识别和回复质量评测
-```
-
-## 主要端口
-
-| 服务 | 端口 |
-|---|---:|
-| Customer Solver API | 8000 |
+| Service | Port |
+| --- | --- |
+| API | 8000 |
 | ChromaDB | 8001 |
 | Redis | 6379 |
 | Prometheus | 9090 |
 | Nginx | 80 |
 
-## 开发和调试
+## API
 
-常用顺序：
+| Endpoint | What it does |
+| --- | --- |
+| `POST /chat` | Main conversation flow |
+| `POST /search` | Search the knowledge base |
+| `POST /knowledge/add` | Add a document |
+| `POST /knowledge/upload` | Upload a file |
+| `GET /knowledge/stats` | Knowledge base stats |
+| `GET /skills` | List loaded skills |
+| `POST /skills/reload` | Reload skills from disk |
+| `GET /monitor` | Agent and tool metrics |
+| `POST /eval/run` | Run the evaluation |
+| `GET /health` | Health check |
 
-```text
-1. /health
-2. /chat
-3. /skills
-4. /monitor
-5. /eval/run
+## Layout
+
+```
+api/main.py                      FastAPI app
+agents/agent_orchestrator.py     routing and agent execution
+agents/tools.py                  tool definitions
+core/intent_recognizer.py        intent recognition
+core/skill_loader.py             skill loading
+memory/conversation_memory.py    Redis + ChromaDB memory
+mcp/tool_manager.py              search tools, cache, circuit breaker
+mcp/knowledge_base.py            ChromaDB knowledge base
+monitor/performance_monitor.py   metrics and routing penalty
+evaluation/evaluator.py          evaluation
+skills/                          business rules
+wiki/                            longer docs (Chinese)
 ```
 
-如果你只想看项目怎么工作，直接读：
+## More docs
 
-- [Customer Solver 定位与技术亮点](wiki/CustomerSolver定位与技术亮点.md)
-- [技术亮点](wiki/技术亮点.md)
-- [重点代码](wiki/重点代码.md)
+The `wiki/` folder has longer write-ups in Chinese:
 
-## 一句话概括
+- [Architecture](wiki/架构图.md)
+- [Design notes](wiki/技术亮点.md)
+- [Code walkthrough](wiki/重点代码.md)
+- [Full usage guide](wiki/完整使用指南.md)
 
-Customer Solver 是一个可观测、可评测、可降级的多 Agent 客服运行时。
+## Stack
+
+Python, FastAPI, Anthropic SDK, Redis, ChromaDB, Prometheus, Nginx, Docker Compose.
